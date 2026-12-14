@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { restrictEmployeeTools, parseBid, validateTurn, missionCompletionStatus, turnOnce, createRuntimeEnsurer, closeRuntimeResources } from '../index.js';
+import { apply, restrictEmployeeTools, parseBid, validateTurn, missionCompletionStatus, turnOnce, createRuntimeEnsurer, closeRuntimeResources } from '../index.js';
 
 for (const [text, expected] of [
   ['【接单】\nI will not pass this on.', 'accept'],
@@ -266,4 +266,90 @@ test('workflow output is preserved in full or rejected, never silently truncated
  const {validateWorkflowOutput}=await import('../index.js');
  assert.equal(validateWorkflowOutput('x'.repeat(5997)+'END'),'x'.repeat(5997)+'END');
  assert.throws(()=>validateWorkflowOutput('x'.repeat(6000)+'END'),/未传给下游/);
+});
+
+test('spawnEmployeeAgent mounts agentPresets, adapts 0.3.0 restrict(), and masks tools during bidding', async () => {
+  const routes = new Map();
+  const calls = [];
+  const mounted = [];
+  const restricted = [];
+  let maskReleased = false;
+  const sections = [];
+  apply({
+    logger: { warn() {} },
+    get(name) {
+      if (name === 'agentPresets') {
+        return {
+          resolve: async () => ({ id: 'standard' }),
+          mount: async (agentCtx, presetId) => {
+            mounted.push(presetId);
+            agentCtx.tools.restrict = (filter) => {
+              restricted.push(filter);
+              if (filter.allow && filter.allow.includes('bash')) {
+                throw new Error('tools.restrict() names unknown inherited tool "bash"; known inherited tools: read, grep');
+              }
+              return () => { if (Array.isArray(filter.allow) && filter.allow.length === 0) maskReleased = true; };
+            };
+          },
+        };
+      }
+      return undefined;
+    },
+    effect(fn) { fn(); },
+    tools: { register() { return () => {}; } },
+    connection: { fetch: { register(r) { routes.set(r.path, r); return () => {}; } } },
+    systemPrompt: { section() { return () => {}; } },
+    sessions: {},
+    commands: { register() { return () => {}; } },
+    agents: {
+      async create(opts) {
+        calls.push(opts);
+        const agentCtx = {
+          tools: { restrict() { return () => {}; } },
+          systemPrompt: {
+            getSectionOrder() { return 10; },
+            section(sec) { sections.push(sec); return () => {}; },
+          },
+        };
+        await opts.setup(agentCtx);
+        const events = [];
+        return {
+          dispose: async () => {},
+          agent: {
+            ctx: agentCtx,
+            status: 'idle',
+            session: { id: 'sess-1', get seq() { return events.length; }, snapshotEvents: (from) => events.slice(from) },
+            followup(msg) {
+              const raw = JSON.stringify(msg);
+              const reply = raw.includes('团队任务派发') ? '[ACCEPT]\nOwned' : 'Done.';
+              events.push(
+                { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: reply }] } } },
+                { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+              );
+            },
+            cancel() {},
+          },
+        };
+      },
+    },
+  }, { companyName: 'Test Co', cwd: '/tmp/workspace-a', workTimeoutMs: 500 });
+  const post = async (route, body = {}) => (await routes.get('/api/dsh-company/' + route).fetch({ json: async () => body })).json();
+  const hired = await post('hire', { id: 'emp-1', name: 'Ada', role: 'engineer', skills: ['read', 'bash', 'grep'] });
+  assert.equal(hired.ok, true);
+  const dispatched = await post('dispatch', { title: 'Verify runtime', employeeIds: ['emp-1'] });
+  assert.equal(dispatched.ok, true);
+  for (let i = 0; i < 60; i++) {
+    const st = await post('state');
+    const m = st.value.missions.find((x) => x.id === dispatched.value.id);
+    if (m && m.status === 'done') break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].meta.agentPreset, 'standard');
+  assert.equal(calls[0].meta.cwd, '/tmp/workspace-a');
+  assert.deepEqual(mounted, ['standard']);
+  assert.ok(restricted.some((f) => Array.isArray(f.allow) && f.allow.length === 2 && f.allow[0] === 'read' && f.allow[1] === 'grep'));
+  assert.ok(restricted.some((f) => Array.isArray(f.allow) && f.allow.length === 0));
+  assert.equal(maskReleased, true);
+  assert.ok(sections.some((s) => s.name === 'company:persona:emp-1'));
 });
